@@ -1,0 +1,10 @@
+1 ESP32-S3
+1 Módulo Sensor temperatura e umidade DHT22
+1 Módulo Sensor de Luz LDR
+1 Led Vermelho
+1 Led Verde
+1 Botão de pressão
+2 Resistor 330 Ohms
+1 ProtoBoard
+18 Jumpers
+1 Display LCD I2C
