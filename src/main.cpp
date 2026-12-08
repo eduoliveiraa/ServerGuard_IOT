@@ -1,471 +1,502 @@
 /*
- * MONITOR DE AMBIENTE - ESP32-S3
+ * SERVERGUARD IoT - Versao 1 (local, sem AWS)
+ * Placa: ESP32-S3 | Programacao: Arduino
  *
- * - Temperatura e umidade via API Open-Meteo (Wi-Fi)
- * - Sensor de luz (LDR) para detectar ambiente escuro
- * - LCD 16x2 I2C
- * - LED verde, LED vermelho, buzzer e botão
+ * Bibliotecas necessarias (Gerenciador de Bibliotecas):
+ *  - hd44780 (Bill Perry)
+ *  - DHT sensor library (Adafruit) + Adafruit Unified Sensor
+ *  - ArduinoJson v7
  *
- * BIBLIOTECAS NECESSÁRIAS:
- * - LiquidCrystal I2C
- * - ArduinoJson
- * - WiFi e HTTPClient (já inclusas no core do ESP32)
+ * Comandos no Monitor Serial (115200 baud) para simular temperatura:
+ *   a = 30 C (acima) | b = 15 C (abaixo) | n = 22 C (normal) | r = sensor real
  */
-
+#include <Arduino.h>
+#include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+#include <hd44780.h>
+#include <hd44780ioClass/hd44780_I2Cexp.h>
 
-// ======================= CONFIGURAÇÕES =======================
+// ====================== CONFIGURACOES ======================
+// --- Wi-Fi ---
+const char* WIFI_SSID  = "SENAI EDUCACIONAL";
+const char* WIFI_SENHA = "info@134";
 
-// Dados da rede Wi-Fi
-const char* NOME_WIFI = "SENAI EDUCACIONAL";
-const char* SENHA_WIFI = "info@134";
-
-// Coordenadas da localidade
+// --- Localizacao (Sao Caetano do Sul - SP). Altere se necessario ---
 const float LATITUDE  = -23.6229;
 const float LONGITUDE = -46.5548;
 
-// Faixa ideal de temperatura
-const float TEMPERATURA_MIN = 18.0;
-const float TEMPERATURA_MAX = 27.0;
+// --- Pinos dos componentes ---
+// DHT22: GPIO 4 | LDR AO: GPIO 5 | LDR DO: GPIO 15
+// Buzzer: GPIO 18 | Botao: GPIO 16
+// LED vermelho: GPIO 11 | LED amarelo: GPIO 12 | LED verde: GPIO 13
+// LCD I2C: SDA GPIO 8 e SCL GPIO 9 (mantidos do projeto original)
+const int PIN_DHT    = 4;
+const int PIN_LDR    = 5;
+const int PIN_LDR_D0 = 15;
+const int PIN_LED_V  = 13;
+const int PIN_LED_R  = 11;
+const int PIN_LED_A  = 12;
+const int PIN_BUZZER = 18;
+const int PIN_BOTAO  = 16;
+const int PIN_SDA    = 8;
+const int PIN_SCL    = 9;
 
-// Definição dos pinos
-const int PINO_SDA     = 8;
-const int PINO_SCL     = 9;
-const int PINO_LED_VERMELHO = 4;
-const int PINO_LED_VERDE    = 5;
-const int PINO_BUZZER       = 6;
-const int PINO_BOTAO        = 7;
-const int PINO_LDR          = 1;
+// --- Limites de temperatura (graus Celsius) ---
+const float TEMP_MIN  = 18.0;
+const float TEMP_MAX  = 27.0;
+const float HISTERESE = 0.0;   // retorno ao normal dentro de 18 a 27 graus
 
-// Configuração do sensor LDR
-// Valores de leitura entre 0 e 4095
-// Abaixo do limite = ambiente escuro
+// --- Limites do LDR (0 a 4095). Ajuste depois de testar o sensor ---
+const int  LDR_LIMITE_ESCURO = 800;   // abaixo disso: ESCURO
+const int  LDR_LIMITE_CLARO  = 2500;  // acima disso: CLARO
+const bool LDR_INVERTIDO     = false; // true se o módulo der valor MAIOR no escuro
 
-const int LIMITE_ESCURO = 1000;
+// --- Intervalos de tempo (milissegundos) ---
+const unsigned long INTERVALO_DHT        = 2500;
+const unsigned long INTERVALO_LDR        = 200;
+const unsigned long INTERVALO_LCD        = 500;
+const unsigned long INTERVALO_TROCA_TELA = 4000;
+const unsigned long INTERVALO_API        = 10UL * 60UL * 1000UL; // 10 min
+const unsigned long INTERVALO_API_ERRO   = 30UL * 1000UL;        // retry após falha
+const unsigned long VALIDADE_API         = 30UL * 60UL * 1000UL; // dado externo vale 30 min
+const unsigned long INTERVALO_WIFI_RETRY = 15UL * 1000UL;
+const unsigned long DEBOUNCE_MS          = 50;
+const uint8_t       MAX_FALHAS_DHT       = 5;
 
-// Altere para true caso a leitura aumente no escuro
-const bool LDR_INVERTIDO = false;
+// --- Piscadas (ms) ---
+const unsigned long PERIODO_LED_R = 500;
+const unsigned long PERIODO_LED_A = 300;
 
-// Intervalo de atualização da API: 2 minutos
-const unsigned long INTERVALO_API = 2UL * 60UL * 1000UL;
+// Ajuste conforme a ligacao dos seus modulos:
+// true = aciona com HIGH; false = aciona com LOW.
+const bool LED_ACENDE_COM_HIGH = true;
 
-// Configuração do LCD I2C
-LiquidCrystal_I2C lcd(0x27, 16, 2);
+// Buzzer:
+// BUZZER_PASSIVO = false para buzzer ativo (modulo que toca ao receber nivel).
+// BUZZER_PASSIVO = true para buzzer passivo (precisa de frequencia).
+// Se o modulo tocar com LOW, altere BUZZER_ATIVO_HIGH para false.
+const bool BUZZER_PASSIVO = false;
+const bool BUZZER_ATIVO_HIGH = true;
+const unsigned int BUZZER_FREQUENCIA = 2200;
 
-// =============================================================
+// ====================== OBJETOS E VARIAVEIS ======================
+DHT dht(PIN_DHT, DHT22);
+hd44780_I2Cexp lcd;
 
-// Variáveis de temperatura e umidade
-float temperatura = NAN;
-float umidade = NAN;
+enum Estado { NORMAL, ALERTA, RESFRIANDO, ERRO_SENSOR };
+Estado estado = NORMAL;
+bool silenciado = false;
 
-bool dadosValidos = false;
+float tempInt = NAN, umidInt = NAN;
+bool  sensorOk = false;
+bool  iniciando = true;           // true até a 1ª leitura válida (ou falha definitiva)
+uint8_t falhasDHT = 0;
+float simulTemp = NAN;            // temperatura simulada via Serial
 
-// Controle do alerta
-bool alertaSilenciado = false;
-bool estadoAnteriorAlerta = false;
+int  ldrValor = 0;
+bool ldrDigital = HIGH; // Estado do pino D0 do modulo LDR
+const char* ldrEstado = "---";
 
-// Controle de tempo
-unsigned long ultimaConsultaAPI = 0;
-unsigned long ultimaAtualizacaoLCD = 0;
-unsigned long ultimoBipe = 0;
+// Dados da API (escritos pela tarefa, lidos pelo loop)
+volatile float tempExt = NAN;
+volatile bool  extValido = false;
+volatile bool  apiOk = false;
+volatile unsigned long extUltima = 0;
 
-bool buzzerLigado = false;
+// Botão
+bool botaoUltimaLeitura = HIGH, botaoEstado = HIGH;
+unsigned long botaoTempo = 0;
 
-// Controle do botão (debounce)
-bool ultimaLeituraBotao = HIGH;
-bool estadoBotao = HIGH;
+// LCD
+char cacheLinha[4][21];
+uint8_t telaIdx = 0;
+unsigned long tTrocaTela = 0, tLCD = 0, tDHT = 0, tLDR = 0, tSerial = 0;
 
-unsigned long ultimoDebounce = 0;
+// ====================== FUNCOES AUXILIARES ======================
+bool foraDaFaixa(float t)   { return t < TEMP_MIN || t > TEMP_MAX; }
+bool dentroComFolga(float t){ return t >= TEMP_MIN && t <= TEMP_MAX; }
+bool piscar(unsigned long periodo) { return (millis() / periodo) % 2; }
 
-// ---------------------------------------------------------------
-// CONEXÃO COM A REDE WI-FI
-// ---------------------------------------------------------------
+const char* textoEstadoTemp() {
+  if (tempInt < TEMP_MIN) return "ABAIXO";
+  if (tempInt > TEMP_MAX) return "ACIMA";
+  return "NORMAL";
+}
 
-void conectarWiFi() {
+// Declaracao antecipada: a funcao e definida mais abaixo.
+void mudarEstado(Estado novo);
 
-  lcd.clear();
-  lcd.print("Conectando WiFi");
+// ====================== LEITURA DOS COMPONENTES ======================
+// Leitura do sensor DHT22, que mede temperatura e umidade
+void lerDHT() {
+  if (millis() - tDHT < INTERVALO_DHT) return;
+  tDHT = millis();
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(NOME_WIFI, SENHA_WIFI);
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
 
-  unsigned long inicio = millis();
-
-  while (WiFi.status() != WL_CONNECTED &&
-         millis() - inicio < 15000) {
-
-    Serial.printf("Status WiFi: %d\n", WiFi.status());
-    delay(300);
-    Serial.print(".");
+  if (isnan(t) || isnan(h)) {
+    if (falhasDHT < 255) falhasDHT++;
+    Serial.println("[DHT22] Falha na leitura");
+    if (falhasDHT >= MAX_FALHAS_DHT) { sensorOk = false; iniciando = false; }
+  } else {
+    falhasDHT = 0;
+    sensorOk = true;
+    iniciando = false;
+    tempInt = t;
+    umidInt = h;
   }
 
-  Serial.println();
+  // Modo de simulacao: troca a temperatura real por um valor de teste
+  if (!isnan(simulTemp)) { tempInt = simulTemp; sensorOk = true; iniciando = false; }
+}
 
-  if (WiFi.status() == WL_CONNECTED) {
+// Leitura do LDR usando o pino analogico AO
+void lerLDR() {
+  if (millis() - tLDR < INTERVALO_LDR) return;
+  tLDR = millis();
 
-    Serial.print("WiFi conectado! IP: ");
-    Serial.println(WiFi.localIP());
-    Serial.print("Gateway/RSSI: ");
-    Serial.print(WiFi.gatewayIP());
-    Serial.printf(" / %d dBm\n", WiFi.RSSI());
+  long soma = 0;
+  for (int i = 0; i < 8; i++) soma += analogRead(PIN_LDR);
+  ldrValor = soma / 8;
+  ldrDigital = digitalRead(PIN_LDR_D0); // Leitura digital do modulo (D0)
+  int v = LDR_INVERTIDO ? (4095 - ldrValor) : ldrValor;  // v maior = mais luz
 
-  } else {
+  if (v < LDR_LIMITE_ESCURO)      ldrEstado = "ESCURO";
+  else if (v < LDR_LIMITE_CLARO)  ldrEstado = "POUCO ILUMINADO";
+  else                            ldrEstado = "CLARO";
+}
 
-    Serial.printf("Falha na conexao WiFi. Status final: %d\n",
-                  WiFi.status());
+// Acao do botao: silencia o alarme e inicia a simulacao de resfriamento
+void tratarBotao() {
+  Serial.println("[BOTAO] Pressionado");
+  if (estado == ALERTA) {
+    silenciado = true;
+
+    // O resfriamento simulado so e iniciado quando a temperatura esta alta.
+    if (tempInt > TEMP_MAX) {
+      mudarEstado(RESFRIANDO);
+    }
   }
 }
 
-// ---------------------------------------------------------------
-// BUSCAR TEMPERATURA E UMIDADE NA API
-// ---------------------------------------------------------------
+// Leitura do botao com protecao contra varios acionamentos seguidos
+void lerBotao() {
+  bool leitura = digitalRead(PIN_BOTAO);
+  if (leitura != botaoUltimaLeitura) { botaoTempo = millis(); botaoUltimaLeitura = leitura; }
+  if (millis() - botaoTempo > DEBOUNCE_MS && leitura != botaoEstado) {
+    botaoEstado = leitura;
+    if (botaoEstado == LOW) tratarBotao();
+  }
+}
 
-bool buscarClima() {
+// Comandos no Monitor Serial para simular a temperatura
+void lerSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'a')      { simulTemp = 30.0; Serial.println("[SIM] 30 C (acima)"); }
+    else if (c == 'b') { simulTemp = 15.0; Serial.println("[SIM] 15 C (abaixo)"); }
+    else if (c == 'n') { simulTemp = 22.0; Serial.println("[SIM] 22 C (normal)"); }
+    else if (c == 'r') { simulTemp = NAN;  Serial.println("[SIM] Sensor real"); }
+    if (c == 'a' || c == 'b' || c == 'n' || c == 'r') tDHT = 0; // força releitura imediata
+  }
+}
 
-  if (WiFi.status() != WL_CONNECTED) {
+// ====================== CONTROLE DOS ESTADOS ======================
+void mudarEstado(Estado novo) {
+  if (novo == estado) return;
+  Serial.printf("[ESTADO] %d -> %d\n", estado, novo);
+  // Ao voltar ao normal ou entrar em um novo alerta, o buzzer pode tocar novamente
+  if (novo == NORMAL || novo == ALERTA) silenciado = false;
+  estado = novo;
+  telaIdx = 2; tTrocaTela = millis();   // mostra a tela de situacao
+}
 
-    conectarWiFi();
+void atualizarEstado() {
+  if (iniciando) return;                       // aguardando 1ª leitura do DHT22
+  if (!sensorOk) { mudarEstado(ERRO_SENSOR); return; }
 
-    if (WiFi.status() != WL_CONNECTED) {
-      Serial.println("API cancelada: WiFi desconectado");
-      return false;
+  switch (estado) {
+    case ERRO_SENSOR:
+      mudarEstado(foraDaFaixa(tempInt) ? ALERTA : NORMAL); break;
+    case NORMAL:
+      if (foraDaFaixa(tempInt)) mudarEstado(ALERTA); break;
+    case ALERTA:
+      if (dentroComFolga(tempInt)) mudarEstado(NORMAL); break;
+    case RESFRIANDO:
+      // Encerra o resfriamento assim que a temperatura voltar para 18 a 27 graus.
+      // Ao mudar para NORMAL, o amarelo apaga e o verde acende automaticamente.
+      if (tempInt >= TEMP_MIN && tempInt <= TEMP_MAX) {
+        silenciado = false;
+        mudarEstado(NORMAL);
+        Serial.println("[SISTEMA] Temperatura voltou ao padrao. Resfriamento encerrado.");
+      } else if (tempInt < TEMP_MIN) {
+        // Se a temperatura ficar abaixo de 18 graus, gera alerta de temperatura baixa.
+        mudarEstado(ALERTA);
+      }
+      break;
+  }
+}
+
+// ====================== CONTROLE DAS SAIDAS ======================
+
+// Liga ou desliga os LEDs respeitando a polaridade configurada.
+void escreverLED(int pino, bool aceso) {
+  bool nivelLigado = LED_ACENDE_COM_HIGH ? HIGH : LOW;
+  bool nivelDesligado = LED_ACENDE_COM_HIGH ? LOW : HIGH;
+  digitalWrite(pino, aceso ? nivelLigado : nivelDesligado);
+}
+
+// Liga ou desliga o buzzer.
+// Para buzzer passivo, gera um tom. Para buzzer ativo, apenas liga/desliga.
+void controlarBuzzer(bool ligado) {
+  if (BUZZER_PASSIVO) {
+    if (ligado) {
+      tone(PIN_BUZZER, BUZZER_FREQUENCIA);
+    } else {
+      noTone(PIN_BUZZER);
     }
+  } else {
+    bool nivelLigado = BUZZER_ATIVO_HIGH ? HIGH : LOW;
+    bool nivelDesligado = BUZZER_ATIVO_HIGH ? LOW : HIGH;
+    digitalWrite(PIN_BUZZER, ligado ? nivelLigado : nivelDesligado);
+  }
+}
+
+void atualizarSaidas() {
+  bool ledVerde = false;
+  bool ledVermelho = false;
+  bool ledAmarelo = false;
+  bool buzzerLigado = false;
+
+  // Pisca os LEDs sem usar delay(), para nao travar os sensores.
+  bool piscaVermelho = ((millis() / PERIODO_LED_R) % 2) == 0;
+  bool piscaAmarelo = ((millis() / PERIODO_LED_A) % 2) == 0;
+
+  switch (estado) {
+    case NORMAL:
+      // Verde fica aceso continuamente enquanto o sensor estiver funcionando.
+      ledVerde = sensorOk && !iniciando;
+      break;
+
+    case ALERTA:
+      // Alerta: vermelho pisca e buzzer toca enquanto nao for silenciado.
+      ledVerde = false;
+      ledAmarelo = false;
+      ledVermelho = piscaVermelho;
+      buzzerLigado = !silenciado && (millis() % 1000 < 700);
+      break;
+
+    case RESFRIANDO:
+      // Resfriamento: somente o amarelo pisca.
+      // O vermelho e o buzzer ficam desligados.
+      ledAmarelo = piscaAmarelo;
+      break;
+
+    case ERRO_SENSOR:
+      // Falha no sensor: vermelho pisca para indicar problema.
+      ledVermelho = piscaVermelho;
+      break;
   }
 
-  IPAddress enderecoIP;
-  if (!WiFi.hostByName("api.open-meteo.com", enderecoIP)) {
-    Serial.println("Falha DNS: api.open-meteo.com nao resolvido");
-    return false;
+  escreverLED(PIN_LED_V, ledVerde);
+  escreverLED(PIN_LED_R, ledVermelho);
+  escreverLED(PIN_LED_A, ledAmarelo);
+  controlarBuzzer(buzzerLigado);
+}
+
+// ====================== DISPLAY LCD ======================
+// Escreve uma linha do LCD somente quando o texto muda
+void escreverLinha(uint8_t linha, const char* txt) {
+  char buf[21];
+  snprintf(buf, sizeof(buf), "%-20.20s", txt);
+  if (strcmp(buf, cacheLinha[linha]) != 0) {
+    lcd.setCursor(0, linha);
+    lcd.print(buf);
+    strcpy(cacheLinha[linha], buf);
   }
+}
 
-  Serial.print("DNS: api.open-meteo.com = ");
-  Serial.println(enderecoIP);
+void telaInterna() {
+  char b[32];
+  escreverLinha(0, "= SERVERGUARD IoT =");
+  if (iniciando) {
+    escreverLinha(1, "Lendo sensor...");
+    escreverLinha(2, "");
+    escreverLinha(3, "");
+  } else if (sensorOk) {
+    snprintf(b, sizeof(b), "Temp. interna: %.1f%cC", tempInt, (char)223); escreverLinha(1, b);
+    if (isnan(umidInt)) snprintf(b, sizeof(b), "Umid. interna: --");
+    else                snprintf(b, sizeof(b), "Umid. interna: %.0f %%", umidInt);
+    escreverLinha(2, b);
+    snprintf(b, sizeof(b), "Estado: %s", textoEstadoTemp());        escreverLinha(3, b);
+  } else {
+    escreverLinha(1, "Temp. interna: --");
+    escreverLinha(2, "Umid. interna: --");
+    escreverLinha(3, "Falha no sensor DHT22");
+  }
+}
 
-  String endereco = "https://api.open-meteo.com/v1/forecast?latitude=" +
-                    String(LATITUDE, 4) +
-                    "&longitude=" +
-                    String(LONGITUDE, 4) +
-                    "&current=temperature_2m,relative_humidity_2m&timezone=auto";
+void telaExterna() {
+  char b[32];
+  escreverLinha(0, "== AMBIENTE ==");
+  if (extValido) snprintf(b, sizeof(b), "Temp. externa: %.1f%cC", (float)tempExt, (char)223);
+  else           snprintf(b, sizeof(b), "Temp. externa: --");
+  escreverLinha(1, b);
+  snprintf(b, sizeof(b), "Luz: %s", ldrEstado);  escreverLinha(2, b);
+  snprintf(b, sizeof(b), "WiFi:%s API:%s",
+           WiFi.status() == WL_CONNECTED ? "OK" : "OFF", apiOk ? "OK" : "OFF");
+  escreverLinha(3, b);
+}
 
-  Serial.print("Consultando API: ");
-  Serial.println(endereco);
+void telaSituacao() {
+  char b[32];
+  escreverLinha(0, "== SITUACAO ==");
+  switch (estado) {
+    case NORMAL:
+      escreverLinha(1, "NORMAL");
+      escreverLinha(2, "Sala no padrao");
+      snprintf(b, sizeof(b), "Ideal: %.0f a %.0f C", TEMP_MIN, TEMP_MAX); escreverLinha(3, b);
+      break;
+    case ALERTA:
+      escreverLinha(1, "ALERTA!");
+      if (tempInt > TEMP_MAX) escreverLinha(2, "Temperatura ACIMA");
+      else                    escreverLinha(2, "Temperatura ABAIXO");
+      escreverLinha(3, silenciado ? "Alarme desligado" : "Botao: silenciar");
+      break;
+    case RESFRIANDO:
+      escreverLinha(1, "RESFRIANDO AMBIENTE");
+      snprintf(b, sizeof(b), "Aguardando <= %.0f%cC", TEMP_MAX, (char)223); escreverLinha(2, b);
+      escreverLinha(3, "Alarme desligado");
+      break;
+    case ERRO_SENSOR:
+      escreverLinha(1, "ERRO NO DHT22");
+      escreverLinha(2, "Verifique a ligacao");
+      escreverLinha(3, "no GPIO 4");
+      break;
+  }
+}
 
-  WiFiClientSecure cliente;
-  cliente.setInsecure();
+void atualizarLCD() {
+  // Quando existe alerta, a tela de situacao aparece mais vezes
+  static const uint8_t seqNormal[] = {0, 1, 2};
+  static const uint8_t seqAlerta[] = {2, 0, 2, 1};
+  static uint8_t pos = 0;
 
+  if (millis() - tTrocaTela >= INTERVALO_TROCA_TELA) {
+    tTrocaTela = millis();
+    pos++;
+    if (estado == NORMAL) telaIdx = seqNormal[pos % 3];
+    else                  telaIdx = seqAlerta[pos % 4];
+  }
+  if (millis() - tLCD < INTERVALO_LCD) return;
+  tLCD = millis();
+
+  switch (telaIdx) {
+    case 0:  telaInterna();  break;
+    case 1:  telaExterna();  break;
+    default: telaSituacao(); break;
+  }
+}
+
+// ====================== WI-FI E API OPEN-METEO ======================
+bool buscarTemperaturaExterna() {
+  WiFiClientSecure client;
+  client.setInsecure();  // Simplificacao para demonstracao: nao valida o certificado HTTPS
   HTTPClient http;
-  http.setTimeout(15000);
-  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
-  http.setReuse(false);
 
-  if (!http.begin(cliente, endereco)) {
-    Serial.println("Falha ao iniciar a requisicao HTTPS");
-    return false;
-  }
+  String url = "https://api.open-meteo.com/v1/forecast?latitude=" + String(LATITUDE, 4) +
+               "&longitude=" + String(LONGITUDE, 4) + "&current=temperature_2m";
+  if (!http.begin(client, url)) return false;
+  http.setTimeout(5000);
 
-  http.addHeader("Accept", "application/json");
-  http.addHeader("Connection", "close");
+  int codigo = http.GET();
+  if (codigo != 200) { Serial.printf("[API] HTTP %d\n", codigo); http.end(); return false; }
 
-  int codigoHTTP = http.GET();
-
-  if (codigoHTTP != HTTP_CODE_OK) {
-
-    Serial.printf("Erro HTTP: %d (free heap: %u)\n",
-                  codigoHTTP,
-                  (unsigned)ESP.getFreeHeap());
-
-    http.end();
-    return false;
-  }
-
-  String resposta = http.getString();
+  String payload = http.getString();
   http.end();
 
-  if (resposta.length() == 0) {
-    Serial.println("Resposta da API vazia");
-    return false;
-  }
+  JsonDocument doc;
+  if (deserializeJson(doc, payload)) { Serial.println("[API] JSON invalido"); return false; }
+  if (doc["current"]["temperature_2m"].isNull()) return false;
 
-  JsonDocument documento;
-  DeserializationError erro = deserializeJson(documento, resposta);
-
-  if (erro) {
-
-    Serial.print("Erro no JSON: ");
-    Serial.println(erro.c_str());
-    Serial.print("Inicio da resposta: ");
-    Serial.println(resposta.substring(0, 200));
-
-    return false;
-  }
-
-  JsonVariant valorTemperatura =
-      documento["current"]["temperature_2m"];
-
-  JsonVariant valorUmidade =
-      documento["current"]["relative_humidity_2m"];
-
-  if (valorTemperatura.is<float>() || valorTemperatura.is<int>() ||
-      valorTemperatura.is<double>()) {
-    temperatura = valorTemperatura.as<float>();
-  } else {
-    temperatura = NAN;
-  }
-
-  if (valorUmidade.is<float>() || valorUmidade.is<int>() ||
-      valorUmidade.is<double>()) {
-    umidade = valorUmidade.as<float>();
-  } else {
-    umidade = NAN;
-  }
-
-  if (!isnan(temperatura) && !isnan(umidade)) {
-
-    Serial.printf(
-        "Temperatura: %.1f C | Umidade: %.0f %%\n",
-        temperatura,
-        umidade
-    );
-
-    return true;
-  }
-
-  Serial.println("JSON recebido sem temperature_2m ou relative_humidity_2m");
-  Serial.println(resposta.substring(0, 300));
-  return false;
+  tempExt = doc["current"]["temperature_2m"].as<float>();
+  extValido = true;
+  extUltima = millis();
+  Serial.printf("[API] Temp externa: %.1f C\n", (float)tempExt);
+  return true;
 }
 
-// ---------------------------------------------------------------
-// VERIFICAR SE O AMBIENTE ESTÁ ESCURO
-// ---------------------------------------------------------------
-
-bool verificarEscuridao() {
-
-  int valorLDR = analogRead(PINO_LDR);
-
-  bool escuro = LDR_INVERTIDO
-                ? (valorLDR > LIMITE_ESCURO)
-                : (valorLDR < LIMITE_ESCURO);
-
-  return escuro;
-}
-
-// ---------------------------------------------------------------
-// LEITURA DO BOTÃO
-// ---------------------------------------------------------------
-
-void lerBotao() {
-
-  bool leitura = digitalRead(PINO_BOTAO);
-
-  if (leitura != ultimaLeituraBotao) {
-    ultimoDebounce = millis();
-  }
-
-  if (millis() - ultimoDebounce > 40 &&
-      leitura != estadoBotao) {
-
-    estadoBotao = leitura;
-
-    if (estadoBotao == LOW) {
-
-      // Silencia o alerta quando o botão é pressionado
-      alertaSilenciado = true;
-
-      Serial.println("Alerta silenciado pelo botao");
+void tarefaClimaExterno(void* param) {
+  unsigned long proximaBusca = 0, ultimaTentativaWifi = 0;
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      apiOk = false;
+      if (millis() - ultimaTentativaWifi > INTERVALO_WIFI_RETRY) {
+        ultimaTentativaWifi = millis();
+        Serial.println("[WIFI] Reconectando...");
+        WiFi.disconnect();
+        WiFi.begin(WIFI_SSID, WIFI_SENHA);
+      }
+    } else if (millis() >= proximaBusca) {
+      apiOk = buscarTemperaturaExterna();
+      proximaBusca = millis() + (apiOk ? INTERVALO_API : INTERVALO_API_ERRO);
     }
-  }
-
-  ultimaLeituraBotao = leitura;
-}
-
-// ---------------------------------------------------------------
-// ATUALIZAÇÃO DAS INFORMAÇÕES NO LCD
-// ---------------------------------------------------------------
-
-void atualizarLCD(
-    bool alertaTemperatura,
-    bool escuro,
-    bool alertaAtivo
-) {
-
-  lcd.setCursor(0, 0);
-
-  if (dadosValidos) {
-
-    char linha[17];
-
-    snprintf(
-        linha,
-        sizeof(linha),
-        "T:%.1fC U:%.0f%%   ",
-        temperatura,
-        umidade
-    );
-
-    lcd.print(linha);
-
-  } else {
-
-    lcd.print("Sem dados API   ");
-  }
-
-  lcd.setCursor(0, 1);
-
-  if (!alertaAtivo) {
-
-    lcd.print("Ambiente normal ");
-
-  } else if (alertaSilenciado) {
-
-    lcd.print("Alerta silenc.  ");
-
-  } else if (alertaTemperatura && escuro) {
-
-    lcd.print("TEMP + ESCURO!  ");
-
-  } else if (alertaTemperatura) {
-
-    lcd.print("TEMP FORA PADRAO");
-
-  } else {
-
-    lcd.print("AMBIENTE ESCURO ");
+    // Se o dado externo ficar muito antigo, ele deixa de ser exibido
+    if (extValido && millis() - extUltima > VALIDADE_API) extValido = false;
+    vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }
 
-// ---------------------------------------------------------------
-// CONFIGURAÇÃO INICIAL DO SISTEMA
-// ---------------------------------------------------------------
-
+// ====================== INICIALIZACAO E REPETICAO ======================
 void setup() {
-
   Serial.begin(115200);
-
-  // Configuração dos pinos
-  pinMode(PINO_LED_VERMELHO, OUTPUT);
-  pinMode(PINO_LED_VERDE, OUTPUT);
-  pinMode(PINO_BUZZER, OUTPUT);
-
-  pinMode(PINO_BOTAO, INPUT_PULLUP);
-
+  pinMode(PIN_LED_V, OUTPUT); pinMode(PIN_LED_R, OUTPUT); pinMode(PIN_LED_A, OUTPUT);
+  pinMode(PIN_LDR_D0, INPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+  escreverLED(PIN_LED_V, false);
+  escreverLED(PIN_LED_R, false);
+  escreverLED(PIN_LED_A, false);
+  controlarBuzzer(false);
+  pinMode(PIN_BOTAO, INPUT_PULLUP);
   analogReadResolution(12);
+  analogSetPinAttenuation(PIN_LDR, ADC_11db);
 
-  // Inicialização do LCD
-  Wire.begin(PINO_SDA, PINO_SCL);
-
-  lcd.init();
+  Wire.begin(PIN_SDA, PIN_SCL);
+  if (lcd.begin(20, 4)) { Serial.println("Display LCD nao encontrado!"); }
   lcd.backlight();
+  for (int i = 0; i < 4; i++) cacheLinha[i][0] = '\0';
+  escreverLinha(0, "SERVERGUARD IoT");
+  escreverLinha(1, "Iniciando...");
+  dht.begin();
 
-  lcd.print("Iniciando...");
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_SENHA);
 
-  // Conexão Wi-Fi e consulta inicial da API
-  conectarWiFi();
+  // Tarefa de rede em outro núcleo: nunca trava sensores/LCD
+  xTaskCreatePinnedToCore(tarefaClimaExterno, "clima", 8192, NULL, 1, NULL, 0);
 
-  dadosValidos = buscarClima();
-
-  ultimaConsultaAPI = millis();
+  delay(2000);  // única espera, só na abertura
+  tDHT = 0;
 }
-
-// ---------------------------------------------------------------
-// PROGRAMA PRINCIPAL
-// ---------------------------------------------------------------
 
 void loop() {
-
-  unsigned long agora = millis();
-
-  // Atualização periódica dos dados da API
-  if (agora - ultimaConsultaAPI >= INTERVALO_API) {
-
-    ultimaConsultaAPI = agora;
-
-    dadosValidos = buscarClima();
-  }
-
-  // Leitura do botão
+  lerSerial();
   lerBotao();
+  lerDHT();
+  lerLDR();
+  atualizarEstado();
+  atualizarSaidas();
+  atualizarLCD();
 
-  // Verificação das condições de alerta
-  bool alertaTemperatura =
-      dadosValidos &&
-      (temperatura < TEMPERATURA_MIN ||
-       temperatura > TEMPERATURA_MAX);
-
-  bool ambienteEscuro = verificarEscuridao();
-
-  bool alertaAtivo =
-      alertaTemperatura || ambienteEscuro;
-
-  // Se o alerta desaparecer, libera o silenciamento
-  if (!alertaAtivo) {
-
-    alertaSilenciado = false;
-  }
-
-  // Um novo alerta libera o buzzer novamente
-  if (alertaAtivo && !estadoAnteriorAlerta) {
-
-    alertaSilenciado = false;
-  }
-
-  estadoAnteriorAlerta = alertaAtivo;
-
-  // -------------------------------------------------------------
-  // CONTROLE DOS LEDS E DO BUZZER
-  // -------------------------------------------------------------
-
-  if (!alertaAtivo) {
-
-    // Ambiente normal: LED verde ligado
-    digitalWrite(PINO_LED_VERDE, HIGH);
-    digitalWrite(PINO_LED_VERMELHO, LOW);
-    digitalWrite(PINO_BUZZER, LOW);
-
-    buzzerLigado = false;
-
-  } else if (alertaSilenciado) {
-
-    // Alerta ativo, mas silenciado pelo botão
-    digitalWrite(PINO_LED_VERDE, LOW);
-    digitalWrite(PINO_LED_VERMELHO, LOW);
-    digitalWrite(PINO_BUZZER, LOW);
-
-    buzzerLigado = false;
-
-  } else {
-
-    // Alerta ativo: LED vermelho e buzzer intermitente
-    digitalWrite(PINO_LED_VERDE, LOW);
-    digitalWrite(PINO_LED_VERMELHO, HIGH);
-
-    if (agora - ultimoBipe >= 300) {
-
-      ultimoBipe = agora;
-
-      buzzerLigado = !buzzerLigado;
-
-      digitalWrite(PINO_BUZZER, buzzerLigado);
-    }
-  }
-
-  // -------------------------------------------------------------
-  // ATUALIZAÇÃO DO LCD A CADA 500 MILISSEGUNDOS
-  // -------------------------------------------------------------
-
-  if (agora - ultimaAtualizacaoLCD >= 500) {
-
-    ultimaAtualizacaoLCD = agora;
-
-    atualizarLCD(
-        alertaTemperatura,
-        ambienteEscuro,
-        alertaAtivo
-    );
+  if (millis() - tSerial > 2000) {  // log para depuração
+    tSerial = millis();
+    Serial.printf("Temp=%.1f Umid=%.0f LDR_AO=%d (%s) LDR_D0=%d Estado=%d Silenciado=%d TempExt=%.1f\n",
+                  tempInt, umidInt, ldrValor, ldrEstado, ldrDigital, estado, silenciado, (float)tempExt);
   }
 }
