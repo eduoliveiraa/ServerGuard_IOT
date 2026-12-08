@@ -3,6 +3,7 @@
 1 Módulo Sensor de Luz LDR
 1 Led Vermelho
 1 Led Verde
+1 Led Amarelo
 1 Botão de pressão
 2 Resistor 330 Ohms
 1 ProtoBoard
