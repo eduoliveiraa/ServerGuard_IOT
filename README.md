@@ -267,17 +267,6 @@ ServerGuard-IoT/
     └── diagramas/
 ```
 
-## 🚀 Próximas melhorias
-
-Como evolução do projeto, estão previstas:
-
-- Integração com AWS IoT Core.
-- Comunicação entre dispositivos utilizando MQTT.
-- Armazenamento dos dados no Amazon DynamoDB.
-- Monitoramento remoto das condições ambientais.
-- Desenvolvimento de um painel para visualização dos dados.
-- Implementação de notificações para situações de alerta.
-
 ## 👨‍💻 Desenvolvimento
 
 Projeto desenvolvido como atividade prática de aprendizagem no SENAI, envolvendo conhecimentos de eletrônica, programação embarcada, sensores, comunicação Wi-Fi e Internet das Coisas (IoT).
