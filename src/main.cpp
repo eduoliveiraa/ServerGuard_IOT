@@ -19,6 +19,128 @@
 #include <DHT.h>
 #include <hd44780.h>
 #include <hd44780ioClass/hd44780_I2Cexp.h>
+#include <ConectividadeESP32.h>
+#include <time.h>
+#include <PubSubClient.h>
+
+//* Prototipos das funções 
+void iniciarConexao();
+void aoSalvarPortal(const String& ssid);
+void aoConectarWifi();
+void aoDesconectarWiFi();
+void aoCoenctarMQTT();
+void aoDesconectarMQTT();
+void aoReceberMensagemMQTT(const char* topico, const String& mensagem);
+void enviarTelemetria();
+time_t tempoAgora_posix();
+
+//*--- Configurações do portal Cativo (Modo Acess Point)---
+#define NOME_PORTAL "Portal_Hideki"
+#define SENHA_PORTAL nullptr
+const uint8_t QNT_FALHAS_ABRIR_PORTAL = 3;
+const uint8_t TEMPO_PORTAL_SEG = 120;
+
+//*--- AWS IOT CORE ---
+#define BROKER "a2srpzgglid9ol-ats.iot.us-east-1.amazonaws.com"
+#define PORTA_BROKER 8883
+#define CLIENT_ID "esp32-serverGuard"
+#define CERT_CA "/certs/AmazonRootCA1.pem"
+#define CERT_DISPOSITIVO "/certs/dispositivo.crt"
+#define CERT_CHAVE "/certs/privada.key"
+
+#define BASE_TOPICO "senai134/guard"
+const uint32_t INTERVALO_ENVIO_MS = 5000;
+
+//*--- Relogio ---
+#define FUSO_HORARIO_LOCAL "<-03>3"
+#define SERVIDOR_NTP_1 "pool.ntp.org"
+#define SERVIDOR_NTP_2 "time.google.com"
+const time_t TS_MINIMO = 1767225600;
+
+//*--- Topicos Globais ---
+const char* TOPICO_PUB [] = {
+  BASE_TOPICO "/telemetria", //* indice 0 -> envia dados da telemetria 
+  BASE_TOPICO "/resposta"    //* inidce 1 -> confirma o comando
+};
+
+const char* TOPICO_SUB [] = {
+  BASE_TOPICO "/comando"     //* indice 0 -> recebe o comando 
+};
+
+ConfigTopicos topicos = {TOPICO_PUB, 2, TOPICO_SUB, 1};
+
+//*--- Configuracoes do Hardware ---
+const int PINO_BOOT = 0;
+const uint32_t TEMPO_BOTAO_ABRIR_PORTAL_MS = 3000;
+
+void iniciarConexao()
+{
+  //* Configurar o comportamento de emergencia caso o WiFi conhecido falhe
+  conectividade.definirPortalAutomatico(true, NOME_PORTAL, SENHA_PORTAL, QNT_FALHAS_ABRIR_PORTAL);
+
+  //* Associa eventos da bilbioteca as funcoes criadas neste codigo (callbacks)
+  conectividade.registrarCallbackPortalSalvo(aoSalvarPortal); //* Dispara ao salvar rede na pagina web
+  conectividade.registrarCallbackWiFiConectado(aoConectarWifi); //* Dispara ao conseguir conectar o roteador
+  conectividade.registrarCallbackWiFiDesconectado(aoDesconectarWiFi); //* Dispara se o sinal cair
+
+  conectividade.registrarCallbackMQTTConectado(aoCoenctarMQTT);
+  conectividade.registrarCallbackMQTTDesconectado(aoDesconectarMQTT);
+  conectividade.registrarCallbackMensagem(aoReceberMensagemMQTT);
+  conectividade.configurarStatus(BASE_TOPICO "/status");
+
+  //* Inicia o modulo WiFi e conecta com o MQTT com certificado 
+   ConfigAWS confAWS = {
+        BROKER,
+        PORTA_BROKER,
+        CLIENT_ID,
+        CERT_CA,
+        CERT_DISPOSITIVO,
+        CERT_CHAVE};
+  conectividade.beginAWS(WIFI_SALVO, confAWS, topicos);
+
+  conectividade.configurarBufferMQTT(512);
+}
+
+void aoSalvarPortal(const String& ssid)
+{
+  Serial.printf("Rede selecionada: %s\n", ssid.c_str());
+}
+
+void aoConectarWifi()
+{
+  Serial.printf("Conectado a %s - IP %s\n\r", conectividade.ssidAtual().c_str(), WiFi.localIP().toString().c_str());
+  configTzTime(FUSO_HORARIO_LOCAL, SERVIDOR_NTP_1, SERVIDOR_NTP_2);
+}
+
+void aoDesconectarWiFi()
+{
+  Serial.printf("WiFi desconectado - tentando reconectar. \n");
+}
+
+void aoCoenctarMQTT()
+{
+  Serial.printf("Conectado ao BROKER %s:%d como %s\n\r", BROKER, PORTA_BROKER, CLIENT_ID);
+}
+
+void aoDesconectarMQTT()
+{
+  Serial.println("Broker desconectado - as mensagens vão ser salvas em fila");
+}
+
+void aoReceberMensagemMQTT(const char* topico, const String& mensagem)
+{
+  Serial.printf("Recebido em %s: %s\n\r", topico, mensagem.c_str());
+}
+
+time_t tempoAgora_posix()
+{
+  time_t agora = time(nullptr);
+
+  //* Guarda 1: antes do servidor NTP responder nao aceitar tempo inferior ao minimo 
+  if(agora < TS_MINIMO) return 0;
+
+  return agora;
+}
 
 // ====================== CONFIGURACOES ======================
 // --- Wi-Fi ---
@@ -115,6 +237,78 @@ unsigned long botaoTempo = 0;
 char cacheLinha[4][21];
 uint8_t telaIdx = 0;
 unsigned long tTrocaTela = 0, tLCD = 0, tDHT = 0, tLDR = 0, tSerial = 0;
+
+void enviarTelemetria()
+{
+    static uint16_t sequencia = 0;
+
+    JsonDocument doc;
+
+    // Identificacao do projeto
+    doc["dispositivo"] = CLIENT_ID;
+    doc["projeto"] = "ServerGuard IoT";
+
+    // Dados do DHT22
+    if (sensorOk && !isnan(tempInt)) {
+        doc["temperatura_interna"] = tempInt;
+        doc["umidade"] = umidInt;
+    } else {
+        doc["temperatura_interna"] = nullptr;
+        doc["umidade"] = nullptr;
+    }
+
+    // Dados do LDR
+    doc["luminosidade"] = ldrValor;
+    doc["luminosidade_estado"] = ldrEstado;
+    doc["luminosidade_digital"] = ldrDigital;
+
+    // Temperatura externa da API Open-Meteo
+    if (extValido) {
+        doc["temperatura_externa"] = (float)tempExt;
+    } else {
+        doc["temperatura_externa"] = nullptr;
+    }
+
+    // Situacao do ambiente
+    switch (estado) {
+        case NORMAL:
+            doc["estado"] = "NORMAL";
+            break;
+
+        case ALERTA:
+            doc["estado"] = "ALERTA";
+            break;
+
+        case RESFRIANDO:
+            doc["estado"] = "RESFRIANDO";
+            break;
+
+        case ERRO_SENSOR:
+            doc["estado"] = "ERRO_SENSOR";
+            break;
+    }
+
+    // Informacoes do dispositivo
+    doc["sensor_ok"] = sensorOk;
+    doc["wifi_rssi"] = WiFi.status() == WL_CONNECTED
+                       ? WiFi.RSSI() : 0;
+
+    doc["sequencia"] = sequencia++;
+    doc["timestamp"] = (uint32_t)tempoAgora_posix();
+
+    // Conversao para JSON
+    String json;
+    serializeJson(doc, json);
+
+    // Publicacao na AWS IoT Core
+    bool enviouMsg = conectividade.publicar(0, json);
+
+    Serial.printf(
+        "[SERVERGUARD] Telemetria %s: %s\n",
+        enviouMsg ? "ENVIADA" : "NA FILA",
+        json.c_str()
+    );
+}
 
 // ====================== FUNCOES AUXILIARES ======================
 bool foraDaFaixa(float t)   { return t < TEMP_MIN || t > TEMP_MAX; }
@@ -439,8 +633,6 @@ void tarefaClimaExterno(void* param) {
       if (millis() - ultimaTentativaWifi > INTERVALO_WIFI_RETRY) {
         ultimaTentativaWifi = millis();
         Serial.println("[WIFI] Reconectando...");
-        WiFi.disconnect();
-        WiFi.begin(WIFI_SSID, WIFI_SENHA);
       }
     } else if (millis() >= proximaBusca) {
       apiOk = buscarTemperaturaExterna();
@@ -476,7 +668,7 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_SENHA);
+  iniciarConexao();
 
   // Tarefa de rede em outro núcleo: nunca trava sensores/LCD
   xTaskCreatePinnedToCore(tarefaClimaExterno, "clima", 8192, NULL, 1, NULL, 0);
@@ -485,18 +677,37 @@ void setup() {
   tDHT = 0;
 }
 
-void loop() {
-  lerSerial();
-  lerBotao();
-  lerDHT();
-  lerLDR();
-  atualizarEstado();
-  atualizarSaidas();
-  atualizarLCD();
 
-  if (millis() - tSerial > 2000) {  // log para depuração
-    tSerial = millis();
-    Serial.printf("Temp=%.1f Umid=%.0f LDR_AO=%d (%s) LDR_D0=%d Estado=%d Silenciado=%d TempExt=%.1f\n",
-                  tempInt, umidInt, ldrValor, ldrEstado, ldrDigital, estado, silenciado, (float)tempExt);
-  }
+void loop() {
+    conectividade.update();
+
+    lerSerial();
+    lerBotao();
+    lerDHT();
+    lerLDR();
+
+    atualizarEstado();
+    atualizarSaidas();
+    atualizarLCD();
+
+    // Envio periodico para AWS IoT Core
+    static uint32_t ultimoEnvio = 0;
+
+    if (millis() - ultimoEnvio >= INTERVALO_ENVIO_MS) {
+        ultimoEnvio = millis();
+        enviarTelemetria();
+    }
+
+    // Log para depuracao
+    if (millis() - tSerial > 2000) {
+        tSerial = millis();
+
+        Serial.printf(
+            "Temp=%.1f Umid=%.0f LDR=%d Estado=%d\n",
+            tempInt,
+            umidInt,
+            ldrValor,
+            estado
+        );
+    }
 }
